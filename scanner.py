@@ -133,11 +133,12 @@ def discover_targets(base_url, cookies=None, crawl_paths=None):
 
         for form in parser.forms:
             action = form["action"] or path
-            full_action = urljoin(base_url.rstrip("/") + path + "/", action)
+            full_action = urljoin(base_url.rstrip("/") + path, action)
             form_path = urlparse(full_action).path or "/"
             method = form["method"] or "GET"
 
             testable = [i for i in form["inputs"] if i["type"] in TESTABLE_INPUT_TYPES]
+            has_password = any(i["type"] == "password" for i in form["inputs"])
             if not testable:
                 continue
 
@@ -161,6 +162,7 @@ def discover_targets(base_url, cookies=None, crawl_paths=None):
                     "method": method,
                     "param": field["name"],
                     "other_params": other_params,
+                    "has_password": has_password,
                 })
 
     return targets
@@ -188,6 +190,19 @@ COMMON_ADMIN_PATHS = [
 ]
 
 
+def _looks_like_probe(text, probe_text):
+    """True when a page is basically the same as the 'nonexistent path' page,
+    i.e. the site's soft-404 page served with a 200 status."""
+    if not probe_text:
+        return False
+    if text.strip() == probe_text.strip():
+        return True
+    # Only compare by length for big pages; a few bytes of difference on a
+    # tiny page means nothing (e.g. "Not Found" vs "admin panel").
+    return (len(probe_text) > 200 and len(text) > 200
+            and abs(len(text) - len(probe_text)) < 20)
+
+
 def check_access_control(base_url, cookies=None):
     findings = []
 
@@ -205,10 +220,26 @@ def check_access_control(base_url, cookies=None):
                 "evidence": f"Disallow entries: {', '.join(sensitive)}"
             })
 
-    # Try common admin paths directly
+    # Catch-all guard: some sites answer HTTP 200 for every URL, so a 200
+    # on /admin means nothing. Probe a path that cannot exist first.
+    probe = safe_get(urljoin(base_url, "/zq7-no-such-page-" + str(int(time.time()))),
+                     cookies=cookies)
+    if probe is not None and probe.status_code == 200:
+        findings.append({
+            "category": "Scanner Info",
+            "severity": "Info",
+            "title": "Admin path check skipped: site returns HTTP 200 for every path",
+            "evidence": "A random nonexistent path also returned 200, so admin-path "
+                        "results would be false positives"
+        })
+        return findings
+
+    # Try common admin paths directly. A 200 that is really the site's
+    # "not found" page (soft 404) does not count.
+    probe_text = probe.text if probe is not None else ""
     for path in COMMON_ADMIN_PATHS:
         resp = safe_get(urljoin(base_url, "/" + path), cookies=cookies)
-        if resp and resp.status_code == 200:
+        if resp and resp.status_code == 200 and not _looks_like_probe(resp.text, probe_text):
             findings.append({
                 "category": "A01: Broken Access Control",
                 "severity": "High",
@@ -233,41 +264,47 @@ def check_idor(base_url, cookies=None, id_param=None, id_path=None):
     """
     id_path: the path containing the id parameter, e.g. "/my-account"
     id_param: the parameter name, e.g. "id"
-    Both must be supplied (from the scan form) for this check to run —
-    without a logged-in session and a known endpoint, IDOR can't be
-    probed meaningfully from the outside.
+    Both must be supplied (from the scan form) for this check to run, and a
+    logged-in session cookie is needed. Without them IDOR can't be probed.
     """
     findings = []
     if not cookies or not id_param or not id_path:
         return findings  # nothing to test without an authenticated target
 
-    # Baseline: what does OUR OWN account page look like?
-    own_url = base_url.rstrip("/") + id_path
-    own_resp = safe_get(own_url, cookies=cookies)
+    own_resp = safe_get(base_url.rstrip("/") + id_path, cookies=cookies)
     if own_resp is None:
         return findings
-    own_length = len(own_resp.text)
+    own_text = own_resp.text
+    own_length = len(own_text)
 
+    def _word_in(word, text):
+        return re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE) is not None
+
+    hits = []
     for guess in COMMON_ID_GUESSES:
         test_url = base_url.rstrip("/") + id_path + f"?{id_param}={guess}"
         resp = safe_get(test_url, cookies=cookies)
         if resp is None:
             continue
+        # A different id returning a normal 200 page with different content is
+        # the signal. "Different" = the guessed name appears in the page and not
+        # on our own page, or the length changes a lot. A length check alone
+        # misses small real differences such as "balance 100" vs "balance 5000".
+        differs = resp.text != own_text
+        guess_in_body = _word_in(guess, resp.text) and not _word_in(guess, own_text)
+        long_diff = abs(len(resp.text) - own_length) > 20
+        if resp.status_code == 200 and "login" not in resp.url.lower() \
+           and differs and (guess_in_body or long_diff):
+            hits.append(f"{id_param}={guess} ({len(resp.text)} bytes)")
 
-        # If a DIFFERENT id returns 200 with meaningfully different
-        # content (not a login redirect, not an error page), that's
-        # a strong IDOR signal — we accessed someone else's data.
-        if resp.status_code == 200 and abs(len(resp.text) - own_length) > 20 \
-           and "login" not in resp.url.lower():
-            findings.append({
-                "category": "A01: Broken Access Control (IDOR)",
-                "severity": "High",
-                "title": f"Possible IDOR — accessed another user's data via '{id_param}={guess}'",
-                "evidence": f"GET {id_path}?{id_param}={guess} returned HTTP 200 with "
-                            f"different content than our own account page "
-                            f"(own: {own_length} bytes, guess: {len(resp.text)} bytes)"
-            })
-
+    if hits:
+        findings.append({
+            "category": "A01: Broken Access Control (IDOR)",
+            "severity": "High",
+            "title": f"Possible IDOR: other users' data returned via '{id_param}' on {id_path}",
+            "evidence": f"Own page: {own_length} bytes. Different 200 pages returned for: "
+                        + "; ".join(hits)
+        })
     return findings
 
 
@@ -329,17 +366,31 @@ FAILURE_KEYWORDS = [
 ]
 
 
-def _test_sqli_target(base_url, cookies, path, param, method, extra_params):
+def _test_sqli_target(base_url, cookies, path, param, method, extra_params,
+                      run_auth_bypass=True):
     """Core SQLi test logic against ONE specific path+param. Returns a
     list with at most one finding (stops at the first solid hit for
     this particular field)."""
     findings = []
+
+    # Neutral value to compare against: no SQL or failure words in it.
+    neutral_resp = build_injection_request(base_url, path, param, "zq7plainprobe",
+                                            method, extra_params, cookies)
+    neutral_status = neutral_resp.status_code if neutral_resp is not None else None
 
     # --- Mode 1: error-based detection ---
     for payload in SQLI_PAYLOADS:
         resp = build_injection_request(base_url, path, param, payload, method, extra_params, cookies)
         if resp is None:
             continue
+        if neutral_status is not None and resp.status_code >= 500 and neutral_status < 500:
+            return [{
+                "category": "A03: Injection",
+                "severity": "Medium",
+                "title": f"Possible SQL injection via '{param}' (server error on injected quote)",
+                "evidence": f"Payload `{payload}` at {method} {path} returned HTTP "
+                            f"{resp.status_code}, while a normal value returned HTTP {neutral_status}"
+            }]
         lower_body = resp.text.lower()
         for sig in SQL_ERROR_SIGNATURES:
             if sig.lower() in lower_body:
@@ -357,8 +408,11 @@ def _test_sqli_target(base_url, cookies, path, param, method, extra_params):
     # (302), some just show a 200 with totally different page content
     # (e.g. a "Welcome" / account page instead of a login form again).
     # So we check THREE independent signals and treat any one as enough.
+    if not run_auth_bypass:
+        return findings
+
     baseline_resp = build_injection_request(
-        base_url, path, param, "definitely_wrong_user_xyz", method, extra_params, cookies
+        base_url, path, param, "zq7plainprobe", method, extra_params, cookies
     )
     if baseline_resp is not None:
         baseline_status = baseline_resp.status_code
@@ -391,12 +445,14 @@ def _test_sqli_target(base_url, cookies, path, param, method, extra_params):
                 and not any(w in resp_lower for w in FAILURE_KEYWORDS)
             )
 
+            server_error_shift = resp.status_code >= 500 and baseline_status < 500
+
             if looks_like_redirect_success or (big_content_shift and resp.status_code == baseline_status) \
-               or lost_failure_wording:
+               or lost_failure_wording or server_error_shift:
                 findings.append({
                     "category": "A03: Injection",
                     "severity": "High",
-                    "title": f"Possible authentication bypass via SQL injection in '{param}'",
+                    "title": f"Possible SQL injection in '{param}' (login bypass behaviour)",
                     "evidence": f"Payload `{payload}` at {method} {path} "
                                 f"returned HTTP {resp.status_code} ({len(resp.text)} bytes), "
                                 f"vs baseline HTTP {baseline_status} ({baseline_len} bytes) "
@@ -441,7 +497,8 @@ def check_injection(base_url, cookies=None, inject_path=None, inject_param=None,
 
     for t in targets:
         hit = _test_sqli_target(base_url, cookies, t["path"], t["param"],
-                                 t["method"], t["other_params"])
+                                 t["method"], t["other_params"],
+                                 run_auth_bypass=t["has_password"])
         findings.extend(hit)
     if not findings:
         tested = ", ".join(f"{t['method']} {t['path']}?{t['param']}" for t in targets)
@@ -468,16 +525,11 @@ TIME_BASED_PAYLOADS = [
 ]
 
 
-def check_blind_sqli(base_url, cookies=None, inject_path=None, inject_param=None,
-                      method="GET", extra_params=None):
+def _test_blind_target(base_url, cookies, path, param, method, extra_params):
+    """Time-based blind SQLi test against ONE specific path + param."""
     findings = []
-    if isinstance(extra_params, str):
-        extra_params = parse_extra_params(extra_params)
-
-    # Baseline timing first — need to know what "normal" looks like.
-    # Use a harmless value in the same field, same path/method, for a fair comparison.
     start = time.time()
-    baseline = build_injection_request(base_url, inject_path, inject_param,
+    baseline = build_injection_request(base_url, path, param,
                                         "baseline_value", method, extra_params, cookies)
     baseline_time = time.time() - start
     if baseline is None:
@@ -485,7 +537,7 @@ def check_blind_sqli(base_url, cookies=None, inject_path=None, inject_param=None
 
     for payload in TIME_BASED_PAYLOADS:
         start = time.time()
-        resp = build_injection_request(base_url, inject_path, inject_param,
+        resp = build_injection_request(base_url, path, param,
                                         payload, method, extra_params, cookies)
         elapsed = time.time() - start
 
@@ -493,13 +545,40 @@ def check_blind_sqli(base_url, cookies=None, inject_path=None, inject_param=None
             findings.append({
                 "category": "A03: Injection",
                 "severity": "High",
-                "title": f"Possible blind SQL injection (time-based) via '{inject_param or 'test'}'",
+                "title": f"Possible blind SQL injection (time-based) via '{param}'",
                 "evidence": f"Payload caused a {elapsed:.1f}s response "
                             f"(baseline was {baseline_time:.1f}s) at "
-                            f"{method} {inject_path or '/'} — payload: {payload}"
+                            f"{method} {path} - payload: {payload}"
             })
-            return findings  # one confirmed hit is enough, stop probing
+            return findings
+    return findings
 
+
+def check_blind_sqli(base_url, cookies=None, inject_path=None, inject_param=None,
+                      method="GET", extra_params=None):
+    """Time-based blind SQLi. With no target given, it discovers the same form
+    fields as the other injection checks. Clean fields answer quickly, so the
+    extra time is only spent when a payload really causes a delay."""
+    if isinstance(extra_params, str):
+        extra_params = parse_extra_params(extra_params)
+
+    if inject_path and inject_param:
+        return _test_blind_target(base_url, cookies, inject_path, inject_param,
+                                   method, extra_params)
+
+    findings = []
+    targets = discover_targets(base_url, cookies=cookies)
+    if not targets:
+        findings.append({
+            "category": "Scanner Info",
+            "severity": "Info",
+            "title": "Blind SQLi auto-discovery found no testable form fields",
+            "evidence": f"Crawled: {', '.join(CRAWL_PATHS)}"
+        })
+        return findings
+    for t in targets:
+        findings.extend(_test_blind_target(base_url, cookies, t["path"], t["param"],
+                                            t["method"], t["other_params"]))
     return findings
 
 
@@ -618,30 +697,73 @@ def check_vulnerable_components(base_url, cookies=None):
 # ---------------------------------------------------------------------------
 # 6. A07: Identification and Authentication Failures — basic rate-limit probe
 # ---------------------------------------------------------------------------
-def check_auth_failures(base_url, cookies=None, login_path="/login", attempts=6):
-    findings = []
-    login_url = urljoin(base_url, login_path)
-
+def _test_auth_target(base_url, cookies, target, attempts):
+    """Send repeated wrong logins to one login form and look for lockout."""
+    url = base_url.rstrip("/") + target["path"]
     statuses = []
     for i in range(attempts):
-        resp = requests.post(
-            login_url,
-            data={"username": "nonexistent_test_user_xyz", "password": f"wrongpass{i}"},
-            timeout=TIMEOUT, verify=False, allow_redirects=False
-        )
+        data = {}
+        for k, v in target["other_params"].items():
+            data[k] = f"wrongpass{i}" if "pass" in k.lower() else v
+        data[target["param"]] = "nonexistent_test_user_xyz"
+        resp = safe_post(url, data=data, cookies=cookies, allow_redirects=False)
         if resp is None:
             continue
         statuses.append(resp.status_code)
 
-    if statuses and len(set(statuses)) == 1 and len(statuses) == attempts:
-        findings.append({
+    if len(statuses) < attempts:
+        return []
+    if all(s == 404 for s in statuses):
+        return [{
+            "category": "Scanner Info",
+            "severity": "Info",
+            "title": f"Auth check skipped: {target['path']} is not a live login endpoint",
+            "evidence": f"Every attempt returned HTTP 404 at POST {target['path']}"
+        }]
+    if any(s in (429, 423) for s in statuses) or len(set(statuses)) > 1:
+        return [{
             "category": "A07: Identification and Authentication Failures",
-            "severity": "Medium",
-            "title": "No rate-limiting or lockout detected on login endpoint",
-            "evidence": f"{attempts} rapid failed login attempts to {login_path} "
-                        f"all returned the same status ({statuses[0]}) — no lockout triggered"
-        })
+            "severity": "Info",
+            "title": f"Login protection responded at {target['path']}",
+            "evidence": f"Response codes across repeated wrong logins: {statuses}"
+        }]
+    return [{
+        "category": "A07: Identification and Authentication Failures",
+        "severity": "Medium",
+        "title": f"No rate-limiting or lockout detected on {target['path']}",
+        "evidence": f"{attempts} rapid failed login attempts all returned HTTP "
+                    f"{statuses[0]} — no lockout triggered"
+    }]
 
+
+def check_auth_failures(base_url, cookies=None, login_path=None, attempts=6):
+    """Finds the real login form(s) on the page and checks for lockout or
+    rate limiting. The path and field names come from the page itself,
+    not a guessed /login with fixed field names."""
+    if login_path:
+        targets = [{"path": login_path, "param": "username", "method": "POST",
+                    "other_params": {"password": "x"}}]
+    else:
+        seen, targets = set(), []
+        found = [t for t in discover_targets(base_url, cookies=cookies) if t["has_password"]]
+        # Prefer the username-style field over the password field
+        found.sort(key=lambda t: "pass" in t["param"].lower())
+        for t in found:
+            if t["path"] not in seen:
+                seen.add(t["path"])
+                targets.append(t)
+
+    if not targets:
+        return [{
+            "category": "Scanner Info",
+            "severity": "Info",
+            "title": "Auth check found no login form",
+            "evidence": "No form with a password field was discovered on the crawled pages"
+        }]
+
+    findings = []
+    for t in targets[:2]:
+        findings.extend(_test_auth_target(base_url, cookies, t, attempts))
     return findings
 
 
